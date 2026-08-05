@@ -2,6 +2,7 @@ import os
 import logging
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import Conflict, InvalidToken
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
     MessageHandler, filters, ContextTypes
@@ -172,10 +173,65 @@ async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+# ─── Диагностика запуска ─────────────────────────────────────────────────────
+
+TOKEN_HELP = (
+    "Открой @BotFather → /mybots → свой бот → API Token, скопируй строку целиком "
+    "и вставь её в переменную BOT_TOKEN (на Railway: вкладка Variables). "
+    "Токен выглядит так: 1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+)
+
+
+def check_token():
+    """Проверяем токен ДО запуска, чтобы в логах была понятная причина,
+    а не питоновский трейсбек."""
+    if not BOT_TOKEN or not BOT_TOKEN.strip():
+        logger.error("❌ НЕТ АВТОРИЗАЦИИ: переменная BOT_TOKEN не задана.")
+        logger.error(TOKEN_HELP)
+        raise SystemExit(1)
+
+    token = BOT_TOKEN.strip()
+    if token != BOT_TOKEN:
+        logger.warning("⚠️ В BOT_TOKEN есть лишние пробелы по краям — обрезаю их.")
+    if ":" not in token:
+        logger.error("❌ НЕТ АВТОРИЗАЦИИ: BOT_TOKEN не похож на токен — в нём нет двоеточия.")
+        logger.error(TOKEN_HELP)
+        raise SystemExit(1)
+    return token
+
+
+async def on_startup(app: Application):
+    """Спрашиваем у Telegram, кто мы. Если токен неверный — узнаем сразу."""
+    me = await app.bot.get_me()
+    logger.info(f"✅ Авторизация прошла: бот @{me.username} (id {me.id})")
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    """Ловим ошибки во время работы и переводим их на человеческий язык."""
+    error = context.error
+    if isinstance(error, Conflict):
+        logger.error(
+            "❌ КОНФЛИКТ: с этим же токеном уже запущен другой экземпляр бота "
+            "(например, локально на компьютере). Оставь работать только один — "
+            "иначе Telegram будет отдавать сообщения то одному, то другому."
+        )
+    elif isinstance(error, InvalidToken):
+        logger.error(f"❌ НЕТ АВТОРИЗАЦИИ: Telegram отклонил BOT_TOKEN. {TOKEN_HELP}")
+    else:
+        logger.exception("Ошибка при обработке обновления", exc_info=error)
+
+
 # ─── Запуск ──────────────────────────────────────────────────────────────────
 
 def main():
-    app = Application.builder().token(BOT_TOKEN).build()
+    token = check_token()
+    app = (
+        Application.builder()
+        .token(token)
+        .post_init(on_startup)
+        .build()
+    )
+    app.add_error_handler(on_error)
 
     # Подхватываем ранее сохранённое видео, чтобы оно работало сразу после старта
     saved_video = load_video_file_id()
@@ -191,7 +247,21 @@ def main():
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, save_video))
 
     logger.info("Бот запущен")
-    app.run_polling()
+    try:
+        app.run_polling()
+    except InvalidToken:
+        logger.error(
+            "❌ НЕТ АВТОРИЗАЦИИ: Telegram ответил «Unauthorized» — токен неверный "
+            "или отозван в @BotFather."
+        )
+        logger.error(TOKEN_HELP)
+        raise SystemExit(1)
+    except Conflict:
+        logger.error(
+            "❌ КОНФЛИКТ: с этим токеном уже работает другой экземпляр бота. "
+            "Останови лишний (локальный на ПК или старый деплой) и запусти заново."
+        )
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
